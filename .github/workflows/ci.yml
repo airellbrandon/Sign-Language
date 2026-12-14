@@ -45,4 +45,4 @@ jobs:
 
       - name: Run Preprocessing & Model Inference Smoke Tests
         run: |
-          pytest -v tests/test_pipeline.py
+          python -m pytest -v tests/test_pipeline.py
