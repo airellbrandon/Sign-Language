@@ -976,20 +976,18 @@ with tab_infer:
             with col_cam:
                 ctx = webrtc_streamer(
                     key="asl-realtime-webcam",
-                    mode=WebRtcMode.SENDRECV,
                     rtc_configuration={
-                        "iceServers": [{"urls": ["stun:stun.l.google.com:19302"]}]
+                        "iceServers": [
+                            {"urls": ["stun:stun.l.google.com:19302"]},
+                            {"urls": ["stun:stun1.l.google.com:19302"]},
+                        ]
                     },
-                    media_stream_constraints={"video": True, "audio": False},
+                    media_stream_constraints={
+                        "video": {"width": {"ideal": 640}, "height": {"ideal": 480}},
+                        "audio": False,
+                    },
                     video_processor_factory=lambda: ASLVideoProcessor(
                         model=model,
-                        class_names=class_names,
-                        use_clahe=use_clahe,
-                        use_center_roi=use_center_roi,
-                        roi_ratio=roi_ratio,
-                        show_skeleton=show_skeleton,
-                        live_predict=True,
-                        hold_seconds=hold_seconds,
                         conf_threshold=conf_threshold,
                     ),
                     async_processing=True,
