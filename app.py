@@ -1160,15 +1160,15 @@ with tab_infer:
                                 "annotated_rgb": annotated_rgb,
                                 "detect_label": detect_label,
                             }
-                    if st.session_state.get("last_snapshot") is not None:
-                        if st.button("Hapus Foto & Reset Hasil", use_container_width=True, key="reset_cam_snapshot"):
-                            st.session_state.pop("last_snapshot", None)
-                            st.rerun()
-
                         else:
                             st.warning("Frame kamera belum siap. Tunggu sebentar lalu coba lagi.")
                     else:
                         st.warning("Klik START pada kamera terlebih dahulu sebelum mengambil foto.")
+
+                if st.session_state.get("last_snapshot") is not None:
+                    if st.button("Hapus Foto & Reset Hasil", use_container_width=True, key="reset_cam_snapshot"):
+                        st.session_state.pop("last_snapshot", None)
+                        st.rerun()
             else:
                 if "cam_reset_key" not in st.session_state:
                     st.session_state["cam_reset_key"] = 0
