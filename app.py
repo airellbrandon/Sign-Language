@@ -988,6 +988,13 @@ with tab_infer:
                     },
                     video_processor_factory=lambda: ASLVideoProcessor(
                         model=model,
+                        class_names=class_names,
+                        use_clahe=use_clahe,
+                        use_center_roi=use_center_roi,
+                        roi_ratio=roi_ratio,
+                        show_skeleton=show_skeleton,
+                        live_predict=True,
+                        hold_seconds=hold_seconds,
                         conf_threshold=conf_threshold,
                     ),
                     async_processing=True,
