@@ -1,300 +1,256 @@
-import json
 import os
-import time
-import threading
-from collections import deque, Counter
-
+import urllib.request
 import cv2
+import json
+import time
 import numpy as np
-
-try:
-    import keras
-except ImportError:
-    from tensorflow import keras
-
+import keras
+import mediapipe as mp
+from mediapipe.tasks import python as mp_python
+from mediapipe.tasks.python import vision
+from collections import deque
 
 # ==============================================================================
-# 1. PENGATURAN PARAMETER (MUDAH DIUBAH)
+# 1. KONFIGURASI UTAMA
 # ==============================================================================
 MODEL_PATH = "saved_models/asl_best_model.keras"
-CLASSES_PATH = "saved_models/classes.json"
+CLASS_NAMES_PATH = "saved_models/class_names.json"
+HAND_TASK_PATH = "hand_landmarker.task"
+HAND_TASK_URL = "https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task"
 
-CAMERA_INDEX = 0               # 0 untuk webcam bawaan, 1/2 untuk webcam eksternal
-MIRROR_FRAME = True            # True agar tampilan webcam seperti cermin
+VIDEO_SOURCE = 0              # 0 untuk webcam, atau isi path file video (misal: "tes.mp4")
+USE_RIGHT_HAND = True         # True = Tangan Kanan | False = Tangan Kiri (setelah kamera di-mirror)
+USE_CLAHE = True              # Default ON untuk membantu pencahayaan (tekan 'E' untuk ON/OFF)
 
-PREDICTION_INTERVAL = 0.2      # Interval prediksi dalam detik (0.2s = 5 prediksi/detik)
-CONFIDENCE_THRESHOLD = 0.80    # Ambang batas confidence minimal (80%)
+# Pengaturan Pembacaan & Ambang Batas Keyakinan
+PREDICT_INTERVAL_SEC = 0.30   # Jeda antar prediksi CNN (detik) agar pembacaan tidak terlalu cepat
+CONFIDENCE_THRESHOLD = 0.85   # Batas minimal keyakinan model (85%)
+HOLD_DURATION_SEC    = 1.20   # Durasi tahan gestur sebelum huruf dikunci (detik)
+COOLDOWN_SEC         = 1.00   # Jeda setelah huruf dikunci agar tidak terbaca ganda
+SMOOTHING_WINDOW     = 4      # Jumlah pembacaan terakhir yang dirata-ratakan
 
-STABILITY_WINDOW = 3           # Jumlah riwayat prediksi terakhir yang dicek
-STABILITY_MIN_COUNT = 2        # Minimal kemunculan kelas yang sama agar dianggap stabil
+# Pengaturan Framing & Skala Kotak Tangan
+IMG_SIZE = 200
+BBOX_PADDING_RATIO = 0.35     # Margin cukup agar ujung jari tidak terpotong
+MIN_BOX_SIDE = 240            # Ukuran kotak minimal (piksel) agar skala stabil saat tangan mengepal
 
-USE_ROI = True                 # True: deteksi di dalam kotak area tangan (lebih akurat)
-ROI_SIZE = 300                 # Ukuran kotak area tangan (300x300 piksel)
-
+HAND_CONNECTIONS = [
+    (0, 1), (1, 2), (2, 3), (3, 4),
+    (0, 5), (5, 6), (6, 7), (7, 8),
+    (5, 9), (9, 10), (10, 11), (11, 12),
+    (9, 13), (13, 14), (14, 15), (15, 16),
+    (13, 17), (0, 17), (17, 18), (18, 19), (19, 20)
+]
 
 # ==============================================================================
-# 2. KELAS UTAMA KLASIFIKASI ASL REAL-TIME
+# 2. MUAT MODEL CNN, KELAS, DAN MEDIAPIPE HAND LANDMARKER
 # ==============================================================================
-class ASLRealtimeClassifier:
-    def __init__(self):
-        # Load model terbaik & daftar nama kelas
-        print(f"[INFO] Memuat model dari: {MODEL_PATH}")
-        self.model = keras.models.load_model(MODEL_PATH)
+if not os.path.exists(HAND_TASK_PATH):
+    print("Mengunduh model MediaPipe hand_landmarker.task...")
+    urllib.request.urlretrieve(HAND_TASK_URL, HAND_TASK_PATH)
+    print("Unduhan selesai.")
 
-        with open(CLASSES_PATH, "r", encoding="utf-8") as f:
-            self.classes = json.load(f)
+model = keras.models.load_model(MODEL_PATH)
+with open(CLASS_NAMES_PATH, "r") as f:
+    class_names = json.load(f)
 
-        # Otomatis membaca ukuran input & channel warna dari arsitektur model
-        # sehingga langsung kompatibel jika model diganti dengan versi baru
-        _, self.img_height, self.img_width, self.img_channels = self.model.input_shape
-        self.has_rescaling_layer = any(
-            isinstance(layer, keras.layers.Rescaling) for layer in self.model.layers
+base_options = mp_python.BaseOptions(model_asset_path=HAND_TASK_PATH)
+options = vision.HandLandmarkerOptions(
+    base_options=base_options,
+    num_hands=1,
+    min_hand_detection_confidence=0.70,
+    min_hand_presence_confidence=0.70,
+    min_tracking_confidence=0.70
+)
+detector = vision.HandLandmarker.create_from_options(options)
+clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+
+# ==============================================================================
+# 3. FUNGSI VISUALISASI LANDMARK, EKSTRAKSI ROI, & PREPROCESSING
+# ==============================================================================
+def draw_hand_skeleton(image, hand_landmarks):
+    h, w, _ = image.shape
+    points = [(int(lm.x * w), int(lm.y * h)) for lm in hand_landmarks]
+    for start_idx, end_idx in HAND_CONNECTIONS:
+        cv2.line(image, points[start_idx], points[end_idx], (0, 255, 0), 2)
+    for pt in points:
+        cv2.circle(image, pt, 4, (0, 0, 255), -1)
+
+def extract_hand_roi(frame, hand_landmarks, padding_ratio=0.35, min_side=240):
+    h, w, _ = frame.shape
+    x_coords = [lm.x * w for lm in hand_landmarks]
+    y_coords = [lm.y * h for lm in hand_landmarks]
+
+    x_min, x_max = min(x_coords), max(x_coords)
+    y_min, y_max = min(y_coords), max(y_coords)
+
+    box_w = x_max - x_min
+    box_h = y_max - y_min
+
+    # Kunci batas ukuran minimal kotak agar pose kepalan tangan tidak ter-zoom berlebihan
+    side = max(box_w, box_h) * (1.0 + padding_ratio * 2)
+    side = max(side, min_side)
+
+    cx = (x_min + x_max) / 2.0
+    # Geser titik pusat 12% ke bawah agar pangkal pergelangan tangan ikut masuk
+    cy = ((y_min + y_max) / 2.0) + (box_h * 0.12)
+
+    x1 = max(0, int(cx - side / 2.0))
+    y1 = max(0, int(cy - side / 2.0))
+    x2 = min(w, int(cx + side / 2.0))
+    y2 = min(h, int(cy + side / 2.0))
+
+    return frame[y1:y2, x1:x2], (x1, y1, x2, y2)
+
+def preprocess_roi(roi_bgr, reverse_horizontal=False, apply_clahe=True):
+    gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
+    if reverse_horizontal:
+        gray = cv2.flip(gray, 1)
+    resized = cv2.resize(gray, (IMG_SIZE, IMG_SIZE), interpolation=cv2.INTER_AREA)
+    if apply_clahe:
+        resized = clahe.apply(resized)
+    tensor = np.expand_dims(resized, axis=(0, -1))
+    return tensor, resized
+
+# ==============================================================================
+# 4. LOOP PEMBACAAN VIDEO / WEBCAM
+# ==============================================================================
+cap = cv2.VideoCapture(VIDEO_SOURCE)
+if not cap.isOpened():
+    raise RuntimeError(f"Gagal membuka sumber video: {VIDEO_SOURCE}")
+
+prob_buffer = deque(maxlen=SMOOTHING_WINDOW)
+last_predict_time = 0.0
+candidate_label = None
+candidate_start_time = None
+confirmed_label = "-"
+confirmed_text = ""
+last_confirm_time = 0.0
+
+current_label = "Menunggu tangan..."
+cnn_view = np.zeros((IMG_SIZE, IMG_SIZE), dtype=np.uint8)
+
+print("Kontrol Keyboard: [H] Ganti Tangan Kanan/Kiri | [E] Toggle Kontras CLAHE | [C] Hapus Teks | [Q] Keluar")
+
+while True:
+    ret, frame = cap.read()
+    if not ret:
+        print("Video selesai atau frame tidak terbaca.")
+        break
+
+    # Mirror tampilan kamera agar natural seperti cermin & orientasi tangan sesuai
+    frame = cv2.flip(frame, 1)
+
+    now = time.time()
+    rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+    mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+    results = detector.detect(mp_image)
+
+    display_frame = frame.copy()
+    progress_ratio = 0.0
+
+    if results.hand_landmarks:
+        hand_lms = results.hand_landmarks[0]
+        draw_hand_skeleton(display_frame, hand_lms)
+
+        roi, (x1, y1, x2, y2) = extract_hand_roi(
+            frame, hand_lms, padding_ratio=BBOX_PADDING_RATIO, min_side=MIN_BOX_SIDE
         )
 
-        print(
-            f"[INFO] Model siap | Input: {self.img_width}x{self.img_height} "
-            f"| Channels: {self.img_channels} | Kelas: {len(self.classes)}"
-        )
-
-        # State untuk Stability Check & Register Letter
-        self.prediction_history = deque(maxlen=STABILITY_WINDOW)
-        self.last_registered_class = None
-        self.registered_text = ""
-
-        # State tampilan & sinkronisasi thread
-        self.current_prediction = "Menunggu..."
-        self.current_confidence = 0.0
-        self.stability_status = "Inisialisasi"
-        self.is_stable = False
-
-        self.latest_roi = None
-        self.frame_lock = threading.Lock()
-        self.state_lock = threading.Lock()
-        self.running = False
-
-    def preprocess_frame(self, roi_bgr: np.ndarray) -> np.ndarray:
-        """Menyesuaikan format warna, resolusi, dan skala piksel dengan model."""
-        if self.img_channels == 1:
-            processed = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY)
-        else:
-            processed = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2RGB)
-
-        processed = cv2.resize(
-            processed,
-            (self.img_width, self.img_height),
-            interpolation=cv2.INTER_AREA
-        )
-
-        # Bentuk tensor (1, height, width, channels)
-        tensor = np.expand_dims(processed, axis=0).astype("float32")
-        if self.img_channels == 1:
-            tensor = np.expand_dims(tensor, axis=-1)
-
-        # Jika model belum memiliki layer Rescaling(1./255), normalisasi manual
-        if not self.has_rescaling_layer:
-            tensor = tensor / 255.0
-
-        return tensor
-
-    def update_state(self, raw_label: str, confidence: float):
-        """Logika Threshold, Stability Check (2/3), Register Letter, & Kelas Khusus."""
-        with self.state_lock:
-            self.current_confidence = confidence
-
-            # 1. Confidence Threshold Check
-            if confidence < CONFIDENCE_THRESHOLD:
-                pred_label = "Unknown"
-            else:
-                pred_label = raw_label
-
-            self.current_prediction = pred_label
-            self.prediction_history.append(pred_label)
-
-            # 2. Stability Check (minimal 2 dari 3 prediksi terakhir sama)
-            counts = Counter(self.prediction_history)
-            most_common_label, count = counts.most_common(1)[0]
-
-            if most_common_label != "Unknown" and count >= STABILITY_MIN_COUNT:
-                stable_class = most_common_label
-                self.is_stable = True
-            else:
-                stable_class = None
-                self.is_stable = False
-
-            # Jika belum stabil atau Unknown, jangan daftarkan huruf apa pun
-            if stable_class is None:
-                if pred_label == "Unknown":
-                    self.stability_status = f"Unknown (< {int(CONFIDENCE_THRESHOLD * 100)}%)"
-                else:
-                    self.stability_status = f"Menunggu Stabil ({count}/{STABILITY_WINDOW})"
-                return
-
-            # 3. Penanganan Kelas Khusus & Register Letter
-            stable_key = stable_class.lower()
-
-            if stable_key == "nothing":
-                # Reset pengunci agar huruf yang sama (double letter) bisa didaftarkan lagi
-                self.last_registered_class = None
-                self.stability_status = "Siap Input (Nothing - Gestur Dilepas)"
-
-            elif stable_key != self.last_registered_class:
-                # Daftarkan karakter/aksi hanya satu kali per gestur stabil
-                if stable_key == "space":
-                    self.registered_text += " "
-                    self.stability_status = "STABIL: [SPACE] Ditambahkan"
-                elif stable_key == "del":
-                    self.registered_text = self.registered_text[:-1]
-                    self.stability_status = "STABIL: [DEL] Karakter Dihapus"
-                else:
-                    self.registered_text += stable_class
-                    self.stability_status = f"TERDAFTAR: '{stable_class}'"
-
-                self.last_registered_class = stable_key
-
-            else:
-                # Gestur masih sama dengan yang terakhir didaftarkan (cegah duplikasi)
-                self.stability_status = f"Stabil: '{stable_class}' (Gestur Ditahan)"
-
-    def _inference_worker(self):
-        """Thread terpisah untuk inferensi CNN agar video webcam tetap mulus."""
-        while self.running:
-            start_time = time.time()
-
-            with self.frame_lock:
-                roi_copy = None if self.latest_roi is None else self.latest_roi.copy()
-
-            if roi_copy is not None:
-                input_tensor = self.preprocess_frame(roi_copy)
-                preds = self.model.predict(input_tensor, verbose=0)[0]
-
-                max_idx = int(np.argmax(preds))
-                confidence = float(preds[max_idx])
-                raw_label = self.classes[max_idx]
-
-                self.update_state(raw_label, confidence)
-
-            # Jaga jeda antar prediksi sesuai PREDICTION_INTERVAL
-            elapsed = time.time() - start_time
-            sleep_time = max(0.0, PREDICTION_INTERVAL - elapsed)
-            time.sleep(sleep_time)
-
-    def draw_ui(self, frame: np.ndarray, roi_coords: tuple):
-        """Menggambar kotak ROI, status prediksi, dan hasil teks ke layar."""
-        h, w, _ = frame.shape
-        x1, y1, x2, y2 = roi_coords
-
-        with self.state_lock:
-            pred = self.current_prediction
-            conf = self.current_confidence * 100
-            status = self.stability_status
-            stable = self.is_stable
-            text_out = self.registered_text
-
-        # Warna kotak ROI: Hijau jika stabil, Kuning jika transisi, Merah jika Unknown
-        if pred == "Unknown":
-            box_color = (0, 0, 255)
-        elif stable:
-            box_color = (0, 220, 0)
-        else:
-            box_color = (0, 215, 255)
-
-        if USE_ROI:
-            cv2.rectangle(frame, (x1, y1), (x2, y2), box_color, 2)
-            cv2.putText(
-                frame, "Area Tangan", (x1, y1 - 10),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.6, box_color, 2
+        if roi.size > 0:
+            # Siapkan tensor input sekaligus perbarui preview 200x200 real-time
+            input_tensor, cnn_view = preprocess_roi(
+                roi, reverse_horizontal=USE_RIGHT_HAND, apply_clahe=USE_CLAHE
             )
 
-        # Panel Informasi Atas (Semi-transparan)
-        overlay = frame.copy()
-        cv2.rectangle(overlay, (0, 0), (w, 115), (20, 20, 20), -1)
-        cv2.rectangle(overlay, (0, h - 75), (w, h), (20, 20, 20), -1)
-        cv2.addWeighted(overlay, 0.75, frame, 0.25, 0, frame)
+            # Jalankan prediksi CNN sesuai jeda waktu (throttling)
+            if (now - last_predict_time) >= PREDICT_INTERVAL_SEC:
+                last_predict_time = now
+                raw_probs = model.predict(input_tensor, verbose=0)[0]
+                prob_buffer.append(raw_probs)
 
-        # Informasi Prediksi, Confidence, dan Status Kestabilan
-        cv2.putText(
-            frame, f"Prediksi   : {pred}", (15, 30),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.75, (255, 255, 255), 2
-        )
-        cv2.putText(
-            frame, f"Confidence : {conf:.1f}%", (15, 62),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (200, 230, 255), 2
-        )
-        cv2.putText(
-            frame, f"Status     : {status}", (15, 94),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.65, box_color, 2
-        )
+            if len(prob_buffer) > 0:
+                avg_probs = np.mean(prob_buffer, axis=0)
+                top_idx = int(np.argmax(avg_probs))
+                current_conf = float(avg_probs[top_idx])
+                predicted_char = class_names[top_idx]
 
-        # Panel Hasil Teks Terdaftar di Bawah
-        display_text = text_out[-45:] if len(text_out) > 45 else text_out
-        cv2.putText(
-            frame, "Hasil Teks:", (15, h - 48),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.55, (180, 180, 180), 1
-        )
-        cv2.putText(
-            frame, f"{display_text}_", (15, h - 16),
-            cv2.FONT_HERSHEY_SIMPLEX, 0.85, (0, 255, 180), 2
-        )
+                if current_conf >= CONFIDENCE_THRESHOLD and (now - last_confirm_time) >= COOLDOWN_SEC:
+                    current_label = f"{predicted_char} ({current_conf*100:.1f}%)"
 
-    def run(self):
-        cap = cv2.VideoCapture(CAMERA_INDEX)
-        if not cap.isOpened():
-            raise RuntimeError(f"Gagal membuka webcam pada index {CAMERA_INDEX}.")
+                    if predicted_char == candidate_label:
+                        elapsed_hold = now - candidate_start_time
+                        progress_ratio = min(1.0, elapsed_hold / HOLD_DURATION_SEC)
 
-        # Jalankan thread prediksi di latar belakang
-        self.running = True
-        worker_thread = threading.Thread(target=self._inference_worker, daemon=True)
-        worker_thread.start()
+                        if elapsed_hold >= HOLD_DURATION_SEC:
+                            confirmed_label = predicted_char
+                            last_confirm_time = now
+                            candidate_label = None
+                            candidate_start_time = None
+                            prob_buffer.clear()
 
-        print("[INFO] Webcam aktif. Tekan 'C' untuk hapus teks, 'Q' atau 'ESC' untuk keluar.")
-
-        try:
-            while True:
-                ret, frame = cap.read()
-                if not ret:
-                    break
-
-                if MIRROR_FRAME:
-                    frame = cv2.flip(frame, 1)
-
-                h, w, _ = frame.shape
-
-                # Tentukan area ROI di sisi kanan layar agar nyaman untuk tangan
-                if USE_ROI:
-                    x2 = w - 40
-                    x1 = max(0, x2 - ROI_SIZE)
-                    y1 = max(125, (h - ROI_SIZE) // 2)
-                    y2 = min(h - 85, y1 + ROI_SIZE)
-                    roi = frame[y1:y2, x1:x2]
+                            if predicted_char == "space":
+                                confirmed_text += " "
+                            elif predicted_char == "del":
+                                confirmed_text = confirmed_text[:-1]
+                            elif predicted_char != "nothing":
+                                confirmed_text += predicted_char
+                    else:
+                        candidate_label = predicted_char
+                        candidate_start_time = now
+                        progress_ratio = 0.0
                 else:
-                    x1, y1, x2, y2 = 0, 0, w, h
-                    roi = frame
+                    candidate_label = None
+                    candidate_start_time = None
+                    progress_ratio = 0.0
+                    if current_conf < CONFIDENCE_THRESHOLD:
+                        current_label = f"Ragu: {predicted_char} ({current_conf*100:.1f}%)"
 
-                # Kirim frame terbaru ke thread inferensi tanpa memblokir tampilan
-                with self.frame_lock:
-                    self.latest_roi = roi
+            # Gambar bounding box & bilah progres waktu tahan
+            box_color = (0, 200, 0) if progress_ratio >= 1.0 else (0, 165, 255)
+            cv2.rectangle(display_frame, (x1, y1), (x2, y2), box_color, 2)
 
-                self.draw_ui(frame, (x1, y1, x2, y2))
-                cv2.imshow("ASL Real-Time Alphabet Classifier", frame)
+            if progress_ratio > 0:
+                bar_w = int((x2 - x1) * progress_ratio)
+                cv2.rectangle(display_frame, (x1, y2 + 6), (x1 + bar_w, y2 + 16), (0, 220, 0), -1)
+                cv2.rectangle(display_frame, (x1, y2 + 6), (x2, y2 + 16), (255, 255, 255), 1)
+    else:
+        prob_buffer.clear()
+        candidate_label = None
+        candidate_start_time = None
+        current_label = "Tangan tidak terdeteksi"
+        cnn_view = np.zeros((IMG_SIZE, IMG_SIZE), dtype=np.uint8)
 
-                key = cv2.waitKey(1) & 0xFF
-                if key in (ord("q"), ord("Q"), 27):  # Q atau ESC
-                    break
-                elif key in (ord("c"), ord("C")):    # C untuk reset teks
-                    with self.state_lock:
-                        self.registered_text = ""
-                        self.last_registered_class = None
-                elif key == 8:                        # Backspace manual
-                    with self.state_lock:
-                        self.registered_text = self.registered_text[:-1]
+    # Panel Informasi UI
+    hand_mode_str = "Tangan Kanan" if USE_RIGHT_HAND else "Tangan Kiri"
+    clahe_str = "ON" if USE_CLAHE else "OFF"
 
-        finally:
-            self.running = False
-            worker_thread.join(timeout=1.0)
-            cap.release()
-            cv2.destroyAllWindows()
+    cv2.rectangle(display_frame, (10, 10), (590, 135), (20, 20, 20), -1)
+    cv2.putText(display_frame, f"Mode: {hand_mode_str} [H] | CLAHE: {clahe_str} [E]", (20, 35),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 200, 0), 2)
+    cv2.putText(display_frame, f"Pembacaan   : {current_label}", (20, 65),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (255, 255, 255), 2)
+    cv2.putText(display_frame, f"Terkonfirmasi: {confirmed_label} | Teks: {confirmed_text}", (20, 95),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 120), 2)
+    cv2.putText(display_frame, f"Min Conf: {int(CONFIDENCE_THRESHOLD*100)}% | Hold: {HOLD_DURATION_SEC}s | [C] Clear [Q] Quit", (20, 122),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 180, 180), 1)
 
+    cv2.imshow("Kamera Utama", display_frame)
+    cv2.imshow("Yang Dilihat Model (200x200)", cnn_view)
 
-if __name__ == "__main__":
-    app = ASLRealtimeClassifier()
-    app.run()
+    key = cv2.waitKey(1) & 0xFF
+    if key == ord('q'):
+        break
+    elif key == ord('h'):
+        USE_RIGHT_HAND = not USE_RIGHT_HAND
+        prob_buffer.clear()
+        candidate_label = None
+    elif key == ord('e'):
+        USE_CLAHE = not USE_CLAHE
+        prob_buffer.clear()
+    elif key == ord('c'):
+        confirmed_text = ""
+
+cap.release()
+detector.close()
+cv2.destroyAllWindows()
