@@ -1137,6 +1137,13 @@ with tab_infer:
         col_snap, col_res = st.columns([1.35, 1], gap="large")
 
         with col_snap:
+            def _reset_snapshot():
+                st.session_state.pop("last_snapshot", None)
+
+            def _reset_fallback_snapshot():
+                st.session_state["cam_reset_key"] = st.session_state.get("cam_reset_key", 0) + 1
+                st.session_state.pop("last_snapshot", None)
+
             if WEBRTC_AVAILABLE:
                 ctx_snap = webrtc_streamer(
                     key="asl-snapshot-webcam",
@@ -1196,20 +1203,26 @@ with tab_infer:
                                 "annotated_rgb": annotated_rgb,
                                 "detect_label": detect_label,
                             }
-                    if st.session_state.get("last_snapshot") is not None:
-                        if st.button("Hapus Foto & Reset Hasil", use_container_width=True, key="reset_cam_snapshot"):
-                            st.session_state.pop("last_snapshot", None)
-                            st.rerun()
-
                         else:
                             st.warning("Frame kamera belum siap. Tunggu sebentar lalu coba lagi.")
                     else:
                         st.warning("Klik START pada kamera terlebih dahulu sebelum mengambil foto.")
+
+                if st.session_state.get("last_snapshot") is not None:
+                    st.button(
+                        "Hapus Foto & Reset Hasil",
+                        use_container_width=True,
+                        key="reset_cam_snapshot",
+                        on_click=_reset_snapshot,
+                    )
             else:
                 if "cam_reset_key" not in st.session_state:
                     st.session_state["cam_reset_key"] = 0
 
-                camera_photo = st.camera_input("Ambil gambar dari kamera", key=f"cam_input_{st.session_state['cam_reset_key']}",)
+                camera_photo = st.camera_input(
+                    "Ambil gambar dari kamera",
+                    key=f"cam_input_{st.session_state['cam_reset_key']}",
+                )
                 if camera_photo is not None and st.button("Prediksi Foto", use_container_width=True):
                     pil_img = Image.open(camera_photo).convert("RGB")
                     clean_rgb = cv2.flip(np.array(pil_img), 1)
@@ -1236,10 +1249,12 @@ with tab_infer:
                     }
 
                 if camera_photo is not None or st.session_state.get("last_snapshot") is not None:
-                    if st.button("Hapus Foto & Reset Hasil", use_container_width=True):
-                        st.session_state["cam_reset_key"] += 1
-                        st.session_state.pop("last_snapshot", None)
-                        st.rerun()
+                    st.button(
+                        "Hapus Foto & Reset Hasil",
+                        use_container_width=True,
+                        key="reset_cam_fallback",
+                        on_click=_reset_fallback_snapshot,
+                    )
 
         with col_res:
             snap_data = st.session_state.get("last_snapshot")
