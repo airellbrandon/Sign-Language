@@ -1,5 +1,5 @@
 # Core Web & WebRTC Streaming
-streamlit>=1.68.0
+streamlit>=1.36.0
 streamlit-webrtc>=0.79.1
 av>=19.1.0
 
