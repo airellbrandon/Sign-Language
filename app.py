@@ -1159,7 +1159,10 @@ with tab_infer:
                     else:
                         st.warning("Klik START pada kamera terlebih dahulu sebelum mengambil foto.")
             else:
-                camera_photo = st.camera_input("Ambil gambar dari kamera")
+                if "cam_reset_key" not in st.session_state:
+                    st.session_state["cam_reset_key"] = 0
+
+                camera_photo = st.camera_input("Ambil gambar dari kamera", key=f"cam_input_{st.session_state['cam_reset_key']}",)
                 if camera_photo is not None and st.button("Prediksi Foto", use_container_width=True):
                     pil_img = Image.open(camera_photo).convert("RGB")
                     clean_rgb = cv2.flip(np.array(pil_img), 1)
@@ -1184,6 +1187,12 @@ with tab_infer:
                         "annotated_rgb": annotated_rgb,
                         "detect_label": detect_label,
                     }
+
+                if camera_photo is not None or st.session_state.get("last_snapshot") is not None:
+                    if st.button("Hapus Foto & Reset Hasil", use_container_width=True):
+                        st.session_state["cam_reset_key"] += 1
+                        st.session_state.pop("last_snapshot", None)
+                        st.rerun()
 
         with col_res:
             snap_data = st.session_state.get("last_snapshot")
