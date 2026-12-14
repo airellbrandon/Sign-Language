@@ -297,7 +297,7 @@ def ensure_mp_task_model():
 # 3. MEDIAPIPE HAND DETECTOR & SKELETON DRAWER
 # ==========================================
 def make_square_bbox(
-    x_min: int, y_min: int, x_max: int, y_max: int, img_w: int, img_h: int, pad_ratio: float = 0.25
+    x_min: int, y_min: int, x_max: int, y_max: int, img_w: int, img_h: int, pad_ratio: float = 0.12
 ):
     box_w = x_max - x_min
     box_h = y_max - y_min
@@ -313,6 +313,42 @@ def make_square_bbox(
     x2 = min(img_w, cx + half)
     y2 = min(img_h, cy + half)
     return (x1, y1, x2, y2)
+
+
+def crop_with_soft_background(img: np.ndarray, bbox: tuple, landmarks_px: list | None):
+    x1, y1, x2, y2 = bbox
+    patch = img[y1:y2, x1:x2].copy()
+    if landmarks_px is None or len(landmarks_px) < 5:
+        return patch
+
+    ph, pw = patch.shape[:2]
+    local_pts = np.array(
+        [[px - x1, py - y1] for (px, py) in landmarks_px], dtype=np.int32
+    )
+    hull = cv2.convexHull(local_pts)
+
+    # Buat mask poligon tangan dan lebarkan sedikit agar tepi seluruh jari tetap tajam
+    mask = np.zeros((ph, pw), dtype=np.uint8)
+    cv2.fillConvexPoly(mask, hull, 255)
+    dilate_k = max(15, int(min(ph, pw) * 0.14) | 1)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (dilate_k, dilate_k))
+    mask = cv2.dilate(mask, kernel, iterations=1)
+
+    # Haluskan batas mask agar tidak muncul garis tepi buatan yang mengacaukan CNN
+    feather_k = max(21, (int(min(ph, pw) * 0.18) | 1))
+    soft_mask = cv2.GaussianBlur(mask, (feather_k, feather_k), 0).astype(np.float32) / 255.0
+    if patch.ndim == 3:
+        soft_mask = np.expand_dims(soft_mask, axis=-1)
+
+    # Blur latar belakang di luar tangan untuk meredam tekstur ruangan yang ramai
+    blur_k = max(31, (int(min(ph, pw) * 0.25) | 1))
+    blurred_patch = cv2.GaussianBlur(patch, (blur_k, blur_k), 0)
+
+    blended = (
+        patch.astype(np.float32) * soft_mask
+        + blurred_patch.astype(np.float32) * (1.0 - soft_mask)
+    )
+    return blended.astype(np.uint8)
 
 
 def draw_hand_skeleton(img: np.ndarray, landmarks_px: list, is_bgr: bool = True):
@@ -437,7 +473,7 @@ def extract_target_and_preview(
     if bbox is not None:
         x1, y1, x2, y2 = bbox
         if (x2 - x1) > 10 and (y2 - y1) > 10:
-            target_crop = clean_rgb[y1:y2, x1:x2]
+            target_crop = crop_with_soft_background(clean_rgb, bbox, landmarks_px)
             if show_skeleton and landmarks_px is not None:
                 draw_hand_skeleton(annotated, landmarks_px, is_bgr=False)
             cv2.rectangle(annotated, (x1, y1), (x2, y2), (245, 130, 32), 4)
@@ -773,7 +809,7 @@ if WEBRTC_AVAILABLE:
                     if (x2 - x1) <= 10 or (y2 - y1) <= 10:
                         return VideoFrame.from_ndarray(img_bgr, format="bgr24")
 
-                    target_crop = clean_bgr[y1:y2, x1:x2]
+                    target_crop = crop_with_soft_background(clean_bgr, bbox, landmarks_px)
                     mode_tag = "MediaPipe"
                     box_color = (32, 130, 245)
 
@@ -1160,15 +1196,15 @@ with tab_infer:
                                 "annotated_rgb": annotated_rgb,
                                 "detect_label": detect_label,
                             }
+                    if st.session_state.get("last_snapshot") is not None:
+                        if st.button("Hapus Foto & Reset Hasil", use_container_width=True, key="reset_cam_snapshot"):
+                            st.session_state.pop("last_snapshot", None)
+                            st.rerun()
+
                         else:
                             st.warning("Frame kamera belum siap. Tunggu sebentar lalu coba lagi.")
                     else:
                         st.warning("Klik START pada kamera terlebih dahulu sebelum mengambil foto.")
-
-                if st.session_state.get("last_snapshot") is not None:
-                    if st.button("Hapus Foto & Reset Hasil", use_container_width=True, key="reset_cam_snapshot"):
-                        st.session_state.pop("last_snapshot", None)
-                        st.rerun()
             else:
                 if "cam_reset_key" not in st.session_state:
                     st.session_state["cam_reset_key"] = 0
